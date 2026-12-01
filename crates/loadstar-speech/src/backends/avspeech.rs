@@ -7,6 +7,10 @@
 //! does not: `writeUtterance:toBufferCallback:` delivers its buffers on the main queue, so a render
 //! completes only while the host services it (a game's event loop does). The render thread waits
 //! with a timeout, so a host that never does gets `Failed`, never a hang.
+//!
+//! A render ends when the synthesizer's delegate says so, not at a zero-length buffer: a long line
+//! is rendered in pieces (split at sentence ends past roughly 200 characters), each followed by a
+//! zero-length buffer (examples/avspeech_long_render.rs).
 
 #![allow(unsafe_code)]
 
@@ -17,11 +21,12 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::sel;
+use objc2::runtime::{NSObject, ProtocolObject};
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_avf_audio::{
     AVAudioBuffer, AVAudioPCMBuffer, AVSpeechBoundary, AVSpeechSynthesisVoice,
-    AVSpeechSynthesisVoiceTraits, AVSpeechSynthesizer, AVSpeechUtterance,
-    AVSpeechUtteranceDefaultSpeechRate, AVSpeechUtteranceMaximumSpeechRate,
+    AVSpeechSynthesisVoiceTraits, AVSpeechSynthesizer, AVSpeechSynthesizerDelegate,
+    AVSpeechUtterance, AVSpeechUtteranceDefaultSpeechRate, AVSpeechUtteranceMaximumSpeechRate,
     AVSpeechUtteranceMinimumSpeechRate,
 };
 use objc2_foundation::NSObjectProtocol;
@@ -329,8 +334,69 @@ impl Backend for AvSpeechBackend {
 struct Collected {
     /// Interleaved samples, channels, rate.
     chunks: Vec<(Vec<f32>, u32, u32)>,
-    /// The zero-length end marker arrived, or the render gave up (late buffers are ignored).
+    /// A zero-length buffer arrived since the last audio. One follows every piece of a long
+    /// line, so it is not the end; it only tells a render whose delegate never reported apart
+    /// from one that never ran.
+    marker: bool,
+    /// The delegate reported the utterance finished or cancelled, or the render gave up (late
+    /// buffers are ignored).
     done: bool,
+}
+
+type RenderState = Arc<(Mutex<Collected>, Condvar)>;
+
+/// What a render's delegate needs: the render's state, and which utterance is its own. The
+/// synthesizer is reused, so a cut render's cancellation can still arrive during the next one.
+struct DelegateIvars {
+    state: RenderState,
+    utterance: usize,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; the class has no Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "LoadstarAvSpeechRenderDelegate"]
+    #[ivars = DelegateIvars]
+    struct RenderDelegate;
+
+    unsafe impl NSObjectProtocol for RenderDelegate {}
+
+    unsafe impl AVSpeechSynthesizerDelegate for RenderDelegate {
+        #[unsafe(method(speechSynthesizer:didFinishSpeechUtterance:))]
+        fn did_finish(&self, _synth: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {
+            self.finished(utterance);
+        }
+
+        #[unsafe(method(speechSynthesizer:didCancelSpeechUtterance:))]
+        fn did_cancel(&self, _synth: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {
+            self.finished(utterance);
+        }
+    }
+);
+
+// SAFETY: the ivars are an Arc of a Mutex and a Condvar, and an address only ever compared.
+unsafe impl Send for RenderDelegate {}
+unsafe impl Sync for RenderDelegate {}
+
+impl RenderDelegate {
+    fn new(state: RenderState, utterance: &AVSpeechUtterance) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DelegateIvars {
+            state,
+            utterance: utterance as *const AVSpeechUtterance as usize,
+        });
+        // SAFETY: NSObject's designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn finished(&self, utterance: &AVSpeechUtterance) {
+        let ivars = self.ivars();
+        if utterance as *const AVSpeechUtterance as usize != ivars.utterance {
+            return;
+        }
+        let (lock, cv) = &*ivars.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+        cv.notify_all();
+    }
 }
 
 /// Interleaved f32 out of one AVAudioPCMBuffer (float or int16, interleaved or not).
@@ -372,6 +438,9 @@ fn samples_of(buf: &AVAudioPCMBuffer) -> (Vec<f32>, u32, u32) {
 pub struct AvSpeechRender {
     voices: Vec<VoiceInfo>,
     synths: std::collections::HashMap<u64, Retained<AVSpeechSynthesizer>>,
+    /// The last render's utterance, kept until the next one exists: a delegate knows its own
+    /// utterance by address, which a freed one could hand to its successor.
+    last: Option<Retained<AVSpeechUtterance>>,
     probed: bool,
 }
 
@@ -382,6 +451,7 @@ impl AvSpeechRender {
         AvSpeechRender {
             voices: Vec::new(),
             synths: std::collections::HashMap::new(),
+            last: None,
             probed: false,
         }
     }
@@ -402,13 +472,18 @@ impl AvSpeechRender {
         }
         autoreleasepool(|_| {
             let u = utterance(&self.voices, selector, text, params)?;
+            self.last = Some(u.clone());
             let synth = self
                 .synths
                 .entry(selector)
                 // SAFETY: a fresh synthesizer; no preconditions.
                 .or_insert_with(|| unsafe { AVSpeechSynthesizer::new() })
                 .clone();
-            let state = Arc::new((Mutex::new(Collected::default()), Condvar::new()));
+            let state: RenderState = Arc::new((Mutex::new(Collected::default()), Condvar::new()));
+            // The synthesizer holds its delegate weakly: this one lives as long as the render.
+            let delegate = RenderDelegate::new(Arc::clone(&state), &u);
+            // SAFETY: a synthesizer owned by this thread; the delegate outlives the render.
+            unsafe { synth.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
             let cb_state = Arc::clone(&state);
             let block = RcBlock::new(move |buf: NonNull<AVAudioBuffer>| {
                 // SAFETY: AVFoundation passes a live buffer for the duration of the call.
@@ -423,8 +498,9 @@ impl AvSpeechRender {
                 };
                 // SAFETY: a live PCM buffer.
                 if unsafe { pcm.frameLength() } == 0 {
-                    c.done = true; // the zero-length buffer marks the end
+                    c.marker = true; // the end of a piece, not of the line (module note)
                 } else {
+                    c.marker = false;
                     c.chunks.push(samples_of(pcm));
                 }
                 cv.notify_all();
@@ -478,12 +554,19 @@ impl AvSpeechRender {
                     break None;
                 }
                 if Instant::now() >= deadline {
+                    // Audio ended on a marker and the delegate never reported: all of it came.
+                    let c = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if c.marker && c.chunks.is_empty() {
+                        break None;
+                    }
                     break Some(true);
                 }
             };
+            lock.lock().unwrap_or_else(|e| e.into_inner()).done = true; // late buffers are ignored
+            // SAFETY: a synthesizer owned by this thread.
+            unsafe { synth.setDelegate(None) };
             if let Some(timed_out) = gave_up {
-                lock.lock().unwrap_or_else(|e| e.into_inner()).done = true; // late buffers are ignored
-                // SAFETY: a synthesizer owned by this thread.
+                // SAFETY: as above.
                 unsafe { synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate) };
                 if timed_out {
                     return Err(BackendError::Failed(
