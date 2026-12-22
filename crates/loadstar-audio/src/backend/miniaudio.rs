@@ -10,8 +10,10 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use super::{StreamInfo, StreamStatus};
 use crate::commands::{Command, Garbage};
@@ -57,19 +59,18 @@ struct State {
     garbage: rtrb::Producer<Garbage>,
     finished: rtrb::Producer<(u32, u64)>,
     scheduled: bool,
+    heartbeat: Arc<AtomicBool>,
 }
 
 pub struct MiniaudioStream {
-    handle: *mut c_void,
-    /// Owns the callback state; miniaudio holds a raw pointer into it until `ls_ma_close`.
-    _state: Box<State>,
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    pub(crate) disconnected: Arc<AtomicBool>,
     pub info: StreamInfo,
     pub backend_name: String,
     status: Arc<StreamStatus>,
 }
-
-// The raw handle is used only by this thread (stop/close) and by miniaudio's own audio thread.
-unsafe impl Send for MiniaudioStream {}
 
 impl MiniaudioStream {
     pub fn status(&self) -> &StreamStatus {
@@ -79,21 +80,29 @@ impl MiniaudioStream {
 
 impl Drop for MiniaudioStream {
     fn drop(&mut self) {
-        // Stopping the device joins miniaudio's thread, so the callback cannot run after this.
-        unsafe { ls_ma_close(self.handle) };
-        self.handle = std::ptr::null_mut();
-        self.status.running.store(false, Ordering::Relaxed);
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 unsafe extern "C" fn data_callback(user: *mut c_void, out: *mut f32, frames: u32) {
-    // SAFETY: `user` is the `State` box that outlives the device (see Drop); miniaudio calls
+    // SAFETY: the worker keeps the State box alive until close joins the callback. miniaudio calls
     // this from one thread at a time, and the game thread never touches `State` after start.
     let state = unsafe { &mut *(user as *mut State) };
+    state.heartbeat.store(true, Ordering::Relaxed);
     if !state.scheduled {
         state.scheduled = true;
         schedule_realtime();
     }
+    // SAFETY: miniaudio provides interleaved stereo output.
+    mix(state, unsafe {
+        std::slice::from_raw_parts_mut(out, frames as usize * 2)
+    });
+}
+
+fn mix(state: &mut State, out: &mut [f32]) {
     let Some(engine) = state.engine.as_mut() else {
         return;
     };
@@ -101,8 +110,6 @@ unsafe extern "C" fn data_callback(user: *mut c_void, out: *mut f32, frames: u32
     while let Ok(cmd) = state.inbox.pop() {
         engine.run(cmd);
     }
-    // SAFETY: miniaudio guarantees `out` holds `frames` interleaved stereo f32 samples.
-    let out = unsafe { std::slice::from_raw_parts_mut(out, frames as usize * 2) };
     let block = engine.config().block_frames * 2;
     for chunk in out.chunks_mut(block) {
         engine.process(chunk);
@@ -191,14 +198,94 @@ pub fn open(
     finished: rtrb::Producer<(u32, u64)>,
 ) -> Result<MiniaudioStream, MiniaudioError> {
     let status = Arc::new(StreamStatus::default());
-    let mut state = Box::new(State {
-        engine: None,
-        inbox,
-        garbage,
-        finished,
-        scheduled: false,
-    });
+    let (ready, opened) = mpsc::sync_channel(1);
+    let (stop, shutdown) = mpsc::channel();
+    let live = status.clone();
+    let pulse = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let disconnected = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let missing = disconnected.clone();
+    // Keep COM context creation and destruction on one thread. Only this worker
+    // owns the device; the game thread never waits for a reconnect.
+    let worker = std::thread::Builder::new()
+        .name("Loadstar output".into())
+        .spawn(move || {
+            let mut state = Box::new(State {
+                engine: None,
+                inbox,
+                garbage,
+                finished,
+                scheduled: false,
+                heartbeat: pulse.clone(),
+            });
+            let (mut handle, info, name) = match start(cfg, &mut state, &live) {
+                Ok(device) => device,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            };
+            let _ = ready.send(Ok((info, name)));
+            let mut retry = cfg;
+            retry.sample_rate = info.sample_rate;
+            let mut scratch = vec![0.0; (info.sample_rate as usize / 50) * 2];
+            #[cfg(test)]
+            let available = || !missing.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let available = || true;
+            let wait = Duration::from_secs(1);
+            while let Err(mpsc::RecvTimeoutError::Timeout) = shutdown.recv_timeout(wait) {
+                if available() && pulse.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                // Automatic routing did not restore callbacks. Close joins the old
+                // callback before the worker accesses the mixer or opens another device.
+                unsafe { ls_ma_close(handle) };
+                live.running.store(false, Ordering::Relaxed);
+                state.scheduled = false;
+                loop {
+                    pulse.store(false, Ordering::Relaxed);
+                    if available()
+                        && let Ok((new_handle, _, _)) = start(retry, &mut state, &live)
+                    {
+                        handle = new_handle;
+                        live.reopen_count.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    // Keep the command queue draining and let short cues expire offline.
+                    for _ in 0..50 {
+                        if !matches!(
+                            shutdown.recv_timeout(Duration::from_millis(20)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            return;
+                        }
+                        mix(&mut state, &mut scratch);
+                    }
+                }
+            }
+            unsafe { ls_ma_close(handle) };
+            live.running.store(false, Ordering::Relaxed);
+        })
+        .map_err(|e| MiniaudioError(e.to_string()))?;
+    let (info, backend_name) = opened.recv().map_err(|e| MiniaudioError(e.to_string()))??;
+    Ok(MiniaudioStream {
+        stop,
+        worker: Some(worker),
+        info,
+        backend_name,
+        status,
+        #[cfg(test)]
+        disconnected,
+    })
+}
 
+fn start(
+    cfg: MiniaudioConfig,
+    state: &mut Box<State>,
+    status: &StreamStatus,
+) -> Result<(*mut c_void, StreamInfo, String), MiniaudioError> {
     // miniaudio only takes the IAudioClient3 low-latency path when a specific period is
     // requested (0 means its 10 ms default), so ask for ~3 ms; the driver clamps it up if needed.
     // Likewise `sample_rate` should stay 0: an application-set rate disables that path.
@@ -215,7 +302,7 @@ pub fn open(
     };
     let (mut rate, mut period, mut backend, mut result) =
         (0u32, 0u32, std::ptr::null::<c_char>(), 0i32);
-    let user = &mut *state as *mut State as *mut c_void;
+    let user = std::ptr::from_mut(&mut **state).cast();
     // SAFETY: plain FFI call; out-pointers are valid locals.
     let handle = unsafe {
         ls_ma_open(
@@ -240,18 +327,24 @@ pub fn open(
             .to_string_lossy()
             .into_owned()
     };
+    if backend_name.eq_ignore_ascii_case("null") {
+        unsafe { ls_ma_close(handle) };
+        return Err(MiniaudioError("no playback endpoint".into()));
+    }
     let info = StreamInfo {
         sample_rate: rate,
         period_frames: period.max(1) as usize,
         channels: 2,
     };
 
-    state.engine = Some(Engine::new(EngineConfig {
-        sample_rate: info.sample_rate,
-        block_frames: info.period_frames,
-        master_gain: cfg.master_gain,
-        voice_cap: cfg.voice_cap,
-    }));
+    state.engine.get_or_insert_with(|| {
+        Engine::new(EngineConfig {
+            sample_rate: info.sample_rate,
+            block_frames: info.period_frames,
+            master_gain: cfg.master_gain,
+            voice_cap: cfg.voice_cap,
+        })
+    });
     // SAFETY: valid handle from ls_ma_open.
     let started = unsafe { ls_ma_start(handle) };
     if started != 0 {
@@ -268,13 +361,7 @@ pub fn open(
         Ordering::Relaxed,
     );
 
-    Ok(MiniaudioStream {
-        handle,
-        _state: state,
-        info,
-        backend_name,
-        status,
-    })
+    Ok((handle, info, backend_name))
 }
 
 fn describe(result: i32) -> String {

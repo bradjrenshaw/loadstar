@@ -830,6 +830,21 @@ impl Space {
                 for s in mono.iter_mut() {
                     match v.phase {
                         Phase::Playing => {
+                            // A continuous loop has no silent boundary frame. Interpolate
+                            // across the seam and carry fractional pitch into the next lap.
+                            if gap_frames == 0 && v.desc.repeat_count == 0 {
+                                if v.pos >= samples.len() as f64 {
+                                    v.pos %= samples.len() as f64;
+                                    v.plays_done = v.plays_done.saturating_add(1);
+                                }
+                                let i = v.pos as usize;
+                                let next = if i + 1 == samples.len() { 0 } else { i + 1 };
+                                let frac = (v.pos - i as f64) as f32;
+                                *s = samples[i] + (samples[next] - samples[i]) * frac;
+                                v.pos += step;
+                                any = true;
+                                continue;
+                            }
                             let i = v.pos as usize;
                             if i + 1 < samples.len() {
                                 let frac = (v.pos - i as f64) as f32;
@@ -1122,6 +1137,36 @@ mod tests {
         s.sync(&[desc.with_flags(flags::RESTART, 0)], &b);
         assert!(energy(&render(&mut s, 1), 0) > 0.0, "RESTART retriggers");
         assert_eq!(s.source_count(), 1, "declared: stays registered");
+    }
+
+    #[test]
+    fn continuous_loops_interpolate_across_the_seam_without_silence() {
+        let buffers = [Some(Arc::new(Buffer {
+            samples: vec![0.25, 0.5, 0.75],
+            rate: 48000,
+        }))];
+        for (pitch, expected) in [
+            (1.0, [0.25, 0.5, 0.75, 0.25, 0.5, 0.75]),
+            (1.25, [0.25, 0.5625, 0.5, 0.4375, 0.75, 0.3125]),
+            (2.0, [0.25, 0.75, 0.5, 0.25, 0.75, 0.5]),
+        ] {
+            let mut s = space();
+            let mut desc = SourceDesc::buffer(1, 0, point(0.0, -1.0)).looping();
+            desc.pitch = pitch;
+            s.upsert(desc, &buffers);
+            let mut out = [0.0; 6];
+            let mut finished = Vec::new();
+            for block in out.chunks_mut(3) {
+                assert!(Space::generate(
+                    &mut s.voices[0],
+                    block,
+                    RATE,
+                    &mut finished
+                ));
+            }
+            assert_eq!(out, expected, "pitch {pitch}");
+            assert!(finished.is_empty());
+        }
     }
 
     #[test]

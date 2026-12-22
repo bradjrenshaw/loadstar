@@ -796,6 +796,61 @@ mod tests {
         all
     }
 
+    #[cfg(feature = "miniaudio")]
+    #[test]
+    #[ignore = "opens a muted output device"]
+    fn recover_muted_output() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::{Duration, Instant};
+        fn wait(mut ready: impl FnMut() -> bool) {
+            let until = Instant::now() + Duration::from_secs(6);
+            while !ready() {
+                assert!(Instant::now() < until, "timed out waiting for audio");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let mut d = Device::open_miniaudio(DeviceConfig {
+            master_gain: 0.0,
+            ..DeviceConfig::default()
+        })
+        .unwrap();
+        let Backend::Miniaudio { stream, .. } = &d.backend else {
+            unreachable!()
+        };
+        let missing = stream.disconnected.clone();
+        let space = d.space_create(SpaceMode::Planar, 1.0, 1.0).unwrap();
+        let buf = d.buffer_create(&[0.0; 960], 1, 48000).unwrap();
+        let play = |d: &mut Device, id| {
+            d.fire(
+                space,
+                SourceDesc::buffer(id, buf, Bounds::Point(Vec3::default())),
+            )
+            .unwrap();
+            wait(|| d.take_finished().contains(&(space, id)));
+        };
+        play(&mut d, 1);
+        for id in [2, 4] {
+            missing.store(true, Relaxed);
+            let Backend::Miniaudio { stream, .. } = &d.backend else {
+                unreachable!()
+            };
+            wait(|| !stream.status().running.load(Relaxed));
+            play(&mut d, id);
+            missing.store(false, Relaxed);
+            let Backend::Miniaudio { stream, .. } = &d.backend else {
+                unreachable!()
+            };
+            wait(|| stream.status().reopen_count.load(Relaxed) == (id / 2) as u32);
+            play(&mut d, id + 1);
+        }
+        missing.store(true, Relaxed);
+        let Backend::Miniaudio { stream, .. } = &d.backend else {
+            unreachable!()
+        };
+        wait(|| !stream.status().running.load(Relaxed));
+        drop(d);
+    }
+
     #[test]
     fn end_to_end_through_the_command_queue() {
         let mut d = device();
